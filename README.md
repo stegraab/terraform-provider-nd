@@ -2,7 +2,7 @@
 
 This is Stegra’s distribution of the CiscoDevNet Nexus Dashboard provider, not an official Cisco release. Its Terraform source address is `stegraab/nd`. It adds [`nd_web_server_certificate`](docs/resources/web_server_certificate.md). Source code for each binary release, including modified MPL-covered files, is available at the corresponding tag in `https://github.com/stegraab/terraform-provider-nd`. Preserve the upstream Apache license and applicable file-level MPL notices; both license texts ship with the binaries.
 
-Fork releases use `vX.Y.Z-stegra.N`. Until Cisco tags an upstream release, `0.1.0` is the Stegra baseline, not a Cisco version. Pin the exact suffixed version in Terraform.
+Run **Manual Release** from `develop` without inputs. It increments `N` in `vX.Y.Z-stegra.N` for the highest stable Cisco tag included in the selected commit. When no such tag exists, `0.1.0` is the Stegra baseline, not a Cisco version. Pin the exact suffixed version in Terraform.
 
 ---
 
