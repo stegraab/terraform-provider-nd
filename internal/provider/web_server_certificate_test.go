@@ -38,10 +38,12 @@ func TestWebServerUploadContract(t *testing.T) {
 		Certificate []uploadFile
 	}
 	require.NoError(t, json.Unmarshal([]byte(payload), &got))
+	require.Len(t, got.Certificate, 1)
+	require.Equal(t, "system", got.Certificate[0].Kind)
 	require.Equal(t, "abc.pem", got.Certificate[0].Name)
 	require.Equal(t, leaf, string(got.Certificate[0].Cert))
-	require.Equal(t, "abc.key", got.Certificate[1].Name)
-	b, _ := pem.Decode(got.Certificate[1].Key)
+	b, _ := pem.Decode(got.Certificate[0].Key)
+	require.NotNil(t, b)
 	require.Equal(t, "ENCRYPTED PRIVATE KEY", b.Type)
 	decoded, err := pkcs8.ParsePKCS8PrivateKey(b.Bytes, []byte(got.Password))
 	require.NoError(t, err)

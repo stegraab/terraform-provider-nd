@@ -119,7 +119,11 @@ func uploadPayload(cert, key, name string) (string, error) {
 	payload, err := json.Marshal(struct {
 		Password string       `json:"password"`
 		Files    []uploadFile `json:"certificate"`
-	}{password, []uploadFile{{Name: name + ".pem", Kind: "system", Cert: []byte(cert)}, {Name: name + ".key", Kind: "system", Key: pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: encrypted})}}})
+	}{password, []uploadFile{{
+		// ND 4.3.1 validates each system item independently as a cert/key pair.
+		Name: name + ".pem", Kind: "system", Cert: []byte(cert),
+		Key: pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: encrypted}),
+	}}})
 	return string(payload), err
 }
 
