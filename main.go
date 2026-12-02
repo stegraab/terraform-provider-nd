@@ -15,6 +15,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+// Modified by Stegra: serve under the fork's Terraform Registry address.
 package main
 
 import (
@@ -42,7 +43,7 @@ func main() {
 	flag.Parse()
 
 	opts := providerserver.ServeOpts{
-		Address: "registry.terraform.io/CiscoDevNet/nd",
+		Address: "registry.terraform.io/stegraab/nd",
 		Debug:   debug,
 	}
 
