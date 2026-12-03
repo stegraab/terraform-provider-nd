@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -35,8 +36,10 @@ func init() {
 
 type webServerCertificate struct{ client *nd.Client }
 type certModel struct {
-	Certificate types.String `tfsdk:"certificate_pem"`
-	Key         types.String `tfsdk:"private_key_pem_wo"`
+	Certificate  types.String `tfsdk:"certificate_pem"`
+	Root         types.String `tfsdk:"gateway_root_ca_pem"`
+	Intermediate types.String `tfsdk:"gateway_intermediate_ca_pem"`
+	Key          types.String `tfsdk:"private_key_pem_wo"`
 }
 
 func (*webServerCertificate) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -44,8 +47,10 @@ func (*webServerCertificate) Metadata(_ context.Context, req resource.MetadataRe
 }
 func (*webServerCertificate) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{Description: "Manages the active Nexus Dashboard webServer system certificate. Destroy relinquishes management without removing the serving certificate.", Attributes: map[string]schema.Attribute{
-		"certificate_pem":    schema.StringAttribute{Required: true, Description: "One PEM-encoded server leaf certificate. Install issuer trust on the dashboard separately."},
-		"private_key_pem_wo": schema.StringAttribute{Required: true, Sensitive: true, WriteOnly: true, Description: "Matching unencrypted PEM private key. Read from configuration only, never saved to plan or state."},
+		"gateway_root_ca_pem":         schema.StringAttribute{Optional: true, Description: "Public root CA PEM for the management listener. Omit to reuse its current chain."},
+		"gateway_intermediate_ca_pem": schema.StringAttribute{Optional: true, Description: "Public intermediate PEM chain, used with gateway_root_ca_pem. Omit for a leaf signed directly by that root."},
+		"certificate_pem":             schema.StringAttribute{Required: true, Description: "One PEM-encoded server leaf certificate. Install issuer trust on the dashboard separately."},
+		"private_key_pem_wo":          schema.StringAttribute{Required: true, Sensitive: true, WriteOnly: true, Description: "Matching unencrypted PEM private key. Read from configuration only, never saved to plan or state."},
 	}}
 }
 func (r *webServerCertificate) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -168,7 +173,7 @@ func systemInventoryName(leaf *x509.Certificate, rows nd.Res) (string, bool, err
 	}
 	return friendly, false, nil
 }
-func (r *webServerCertificate) reconcile(ctx context.Context, cert, key string) error {
+func (r *webServerCertificate) reconcile(ctx context.Context, cert, key string, root, intermediate types.String) error {
 	if err := r.secure(); err != nil {
 		return err
 	}
@@ -207,17 +212,33 @@ func (r *webServerCertificate) reconcile(ctx context.Context, cert, key string) 
 	if err != nil {
 		return err
 	}
-	if serving == fingerprint {
+	if !intermediate.IsNull() && root.IsNull() {
+		return errors.New("gateway_intermediate_ca_pem requires gateway_root_ca_pem")
+	}
+	if serving == fingerprint && root.IsNull() {
 		return nil
 	}
 	// Use a private client: never follow a redirect with the upload body and never log payloads.
-	c, err := nd.NewClient(r.client.Url, r.client.BasePath, r.client.Usr, r.client.Pwd, r.client.Domain, false, nd.MaxRetries(0), nd.RequestTimeout(r.client.HttpClient.Timeout))
+	c, err := r.gatewayClient()
 	if err != nil {
 		return err
 	}
-	c.HttpClient.Transport = r.client.HttpClient.Transport
-	c.HttpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	withContext := func(req *nd.Req) { req.HttpReq = req.HttpReq.WithContext(ctx) }
+	before, err := gatewaySettings(ctx, c)
+	if err != nil {
+		return err
+	}
+	gateway, err := gatewayRequest(ctx, c, http.MethodGet, gatewayPath, nil)
+	if err != nil {
+		return err
+	}
+	change, err := prepareGateway(gateway, leaf, cert, key, root.ValueString(), intermediate.ValueString(), !root.IsNull())
+	if err != nil {
+		return err
+	}
+	if serving == fingerprint && !change.changed {
+		return nil
+	}
 	list, err := c.Get(certPath, nd.NoLogPayload, withContext)
 	if err != nil {
 		return err
@@ -240,16 +261,34 @@ func (r *webServerCertificate) reconcile(ctx context.Context, cert, key string) 
 		}
 	}
 	_, attachErr := c.Put("/infra/security/features/webServer/certificates/"+name+".pem", "", nd.NoLogPayload, withContext)
+	if attachErr != nil {
+		return fmt.Errorf("webServer attachment failed; no gateway write attempted: %w", attachErr)
+	}
+	gatewayErr := change.activate(ctx, c, before)
 	wait, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	for {
 		if got, e := r.served(wait); e == nil && got == fingerprint {
-			return nil
+			data, e := gatewayRequest(wait, c, http.MethodGet, gatewayPath, nil)
+			if e == nil {
+				confirmed, e := prepareGateway(data, leaf, cert, key, root.ValueString(), intermediate.ValueString(), !root.IsNull())
+				if e == nil && !confirmed.changed {
+					after, e := gatewaySettings(wait, c)
+					if e != nil {
+						return e
+					}
+					if !reflect.DeepEqual(before, after) {
+						return errors.New("gateway certificate activated but unrelated gateway settings changed; inspect before retrying")
+					}
+					return nil
+				}
+			}
+
 		}
 		select {
 		case <-wait.Done():
-			if attachErr != nil {
-				return fmt.Errorf("certificate attachment not confirmed: %w", attachErr)
+			if gatewayErr != nil {
+				return fmt.Errorf("gateway activation not confirmed: %w", gatewayErr)
 			}
 			return errors.New("dashboard did not serve the requested certificate before timeout")
 		case <-time.After(2 * time.Second):
@@ -264,7 +303,7 @@ func (r *webServerCertificate) apply(ctx context.Context, plan tfsdk.Plan, confi
 	if d.HasError() {
 		return
 	}
-	if err := r.reconcile(ctx, model.Certificate.ValueString(), key.ValueString()); err != nil {
+	if err := r.reconcile(ctx, model.Certificate.ValueString(), key.ValueString(), model.Root, model.Intermediate); err != nil {
 		d.AddError("Cannot configure dashboard web server certificate", err.Error())
 		return
 	}
@@ -299,6 +338,33 @@ func (r *webServerCertificate) Read(ctx context.Context, req resource.ReadReques
 	}
 	if got != expected {
 		resp.State.RemoveResource(ctx)
+		return
+	}
+	if !m.Root.IsNull() {
+		c, err := r.gatewayClient()
+		if err != nil {
+			resp.Diagnostics.AddError("Cannot read gateway CA chain", err.Error())
+			return
+		}
+		data, err := gatewayRequest(ctx, c, http.MethodGet, gatewayPath, nil)
+		if err != nil {
+			resp.Diagnostics.AddError("Cannot read gateway CA chain", err.Error())
+			return
+		}
+		block, _ := pem.Decode([]byte(m.Certificate.ValueString()))
+		leaf, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid stored certificate", err.Error())
+			return
+		}
+		g, err := prepareGateway(data, leaf, m.Certificate.ValueString(), "", m.Root.ValueString(), m.Intermediate.ValueString(), true)
+		if err != nil {
+			resp.Diagnostics.AddError("Cannot compare gateway CA chain", err.Error())
+			return
+		}
+		if g.changed {
+			resp.State.RemoveResource(ctx)
+		}
 	}
 }
 func (*webServerCertificate) Delete(context.Context, resource.DeleteRequest, *resource.DeleteResponse) {
