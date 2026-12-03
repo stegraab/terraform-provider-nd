@@ -6,9 +6,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -75,4 +77,26 @@ func TestWebServerVerifiedLeaf(t *testing.T) {
 	require.Equal(t, want, fp)
 	c.Insecure = true
 	require.Error(t, r.secure())
+}
+
+func TestSystemInventoryName(t *testing.T) {
+	leaf := &x509.Certificate{Raw: []byte("one"), NotAfter: time.Date(2027, 12, 2, 23, 0, 0, 0, time.UTC)}
+	sum := sha256.Sum256(leaf.Raw)
+	friendly := fmt.Sprintf("dashboard-https-2027-12-02-%x", sum[:8])
+	legacy := fmt.Sprintf("tf-%x", sum)
+	for _, tt := range []struct {
+		rows, want string
+		exists     bool
+	}{{"[]", friendly, false}, {fmt.Sprintf(`[{"certificateName":"%s.pem","certificateType":"system"}]`, legacy), legacy, true}, {fmt.Sprintf(`[{"certificateName":"%s.pem","certificateType":"system"},{"certificateName":"%s.pem","certificateType":"system"}]`, legacy, friendly), friendly, true}} {
+		n, found, err := systemInventoryName(leaf, gjson.Parse(tt.rows))
+		require.NoError(t, err)
+		require.Equal(t, tt.want, n)
+		require.Equal(t, tt.exists, found)
+	}
+	_, _, err := systemInventoryName(leaf, gjson.Parse(fmt.Sprintf(`[{"certificateName":"%s.pem","certificateType":"ca"}]`, friendly)))
+	require.Error(t, err)
+	leaf.Raw = []byte("renewed on the same day")
+	n, _, err := systemInventoryName(leaf, gjson.Parse(`[]`))
+	require.NoError(t, err)
+	require.NotEqual(t, friendly, n)
 }
