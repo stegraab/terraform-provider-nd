@@ -37,6 +37,7 @@ func fixtureCA(t *testing.T, isCA bool) caModel {
 	return caModel{Name: types.StringValue("issuer.pem"), PEM: types.StringValue(cert), Digest: types.StringValue(fp)}
 }
 func TestTrustedCAValidation(t *testing.T) {
+	validateCA := func(m caModel) error { _, err := validatedCADigest(m); return err }
 	m := fixtureCA(t, true)
 	require.NoError(t, validateCA(m))
 	other := m
@@ -98,7 +99,9 @@ func TestTrustedCALifecycle(t *testing.T) {
 	sr := resource.SchemaResponse{}
 	r.Schema(ctx, resource.SchemaRequest{}, &sr)
 	desired := tfsdk.State{Schema: sr.Schema}
-	require.False(t, desired.Set(ctx, m).HasError())
+	configured := m
+	configured.Digest = types.StringUnknown() // PEM was unavailable during planning.
+	require.False(t, desired.Set(ctx, configured).HasError())
 	plan := tfsdk.Plan{Schema: sr.Schema, Raw: desired.Raw}
 	fresh := func() resource.CreateResponse { return resource.CreateResponse{State: tfsdk.State{Schema: sr.Schema}} }
 	create := func() resource.CreateResponse {
@@ -110,6 +113,10 @@ func TestTrustedCALifecycle(t *testing.T) {
 	reject = false
 	created := create()
 	require.False(t, created.Diagnostics.HasError())
+	var saved caModel
+	require.False(t, created.State.Get(ctx, &saved).HasError())
+	require.Equal(t, m.Digest, saved.Digest)
+	require.True(t, saved.Expected.IsNull())
 	require.True(t, create().Diagnostics.HasError())
 	require.Equal(t, 2, uploads)
 	imp := resource.ImportStateResponse{State: tfsdk.State{Schema: sr.Schema}}
@@ -133,4 +140,55 @@ func TestTrustedCALifecycle(t *testing.T) {
 	r.Read(ctx, resource.ReadRequest{State: out.State}, &absent)
 	require.False(t, absent.Diagnostics.HasError())
 	require.True(t, absent.State.Raw.IsNull())
+}
+
+func TestTrustedCAOptionalPinPlan(t *testing.T) {
+	ctx := context.Background()
+	r := trustedCA{}
+	schema := resource.SchemaResponse{}
+	r.Schema(ctx, resource.SchemaRequest{}, &schema)
+	prior := fixtureCA(t, true)
+	newCA := fixtureCA(t, true)
+	wrong := types.StringValue(strings.Repeat("0", 64))
+	state := func(m caModel) tfsdk.State {
+		t.Helper()
+		s := tfsdk.State{Schema: schema.Schema}
+		require.False(t, s.Set(ctx, m).HasError())
+		return s
+	}
+	for _, tt := range []struct {
+		name                           string
+		pem, legacy, expected, planned types.String
+		rename, fail                   bool
+	}{
+		{"drop existing pin without rotation", prior.PEM, types.StringNull(), types.StringNull(), prior.Digest, false, false},
+		{"explicit pin", prior.PEM, types.StringNull(), prior.Digest, prior.Digest, false, false},
+		{"legacy pin", prior.PEM, prior.Digest, types.StringNull(), prior.Digest, false, false},
+		{"wrong explicit pin", prior.PEM, types.StringNull(), wrong, types.StringNull(), false, true},
+		{"wrong legacy pin", prior.PEM, wrong, types.StringNull(), types.StringNull(), false, true},
+		{"same name rotation", newCA.PEM, types.StringNull(), types.StringNull(), types.StringNull(), false, true},
+		{"new name rotation", newCA.PEM, types.StringNull(), types.StringNull(), newCA.Digest, true, false},
+		{"apply time PEM", types.StringUnknown(), types.StringNull(), types.StringNull(), types.StringUnknown(), false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := prior
+			m.PEM = tt.pem
+			m.Digest = tt.legacy
+			m.Expected = tt.expected
+			if tt.rename {
+				m.Name = types.StringValue("new-issuer.pem")
+			}
+			input := state(m)
+			pl := tfsdk.Plan{Schema: schema.Schema, Raw: input.Raw}
+			q := resource.ModifyPlanRequest{Config: tfsdk.Config{Schema: schema.Schema, Raw: input.Raw}, Plan: pl, State: state(prior)}
+			out := resource.ModifyPlanResponse{Plan: pl}
+			r.ModifyPlan(ctx, q, &out)
+			require.Equal(t, tt.fail, out.Diagnostics.HasError())
+			if !tt.fail {
+				var got caModel
+				require.False(t, out.Plan.Get(ctx, &got).HasError())
+				require.Equal(t, tt.planned, got.Digest)
+			}
+		})
+	}
 }
