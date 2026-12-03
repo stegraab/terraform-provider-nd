@@ -25,3 +25,5 @@ resource "nd_web_server_certificate" "dashboard" {
 - `private_key_pem_wo` (required, sensitive, write-only string): the matching unencrypted private key; Terraform 1.11 or newer. The provider encrypts the key for upload without storing the key or transport passphrase in state.
 
 Refresh compares the leaf served by the configured endpoint; TLS or connection failures are errors, not evidence of drift. Apply adopts an already-serving matching certificate. Destroy relinquishes management without detaching or deleting any certificate. Older system certificates remain available for rollback. This resource does not configure DNS or verify other nodes behind a shared name.
+
+New system inventory filenames use `dashboard-https-<UTC expiry date>-<first 16 SHA-256 hex digits>.pem`. This label does not change the certificate subject or SANs. Existing `tf-<full fingerprint>.pem` entries can be reused; the provider does not rename or detach them for display. TLS verification compares the complete fingerprint.

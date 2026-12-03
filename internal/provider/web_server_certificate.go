@@ -145,6 +145,29 @@ func successfulUpload(res nd.Res, name string) bool {
 	}
 	return seen
 }
+
+// Choose a readable, per-issuance basename for new uploads. Reuse an older
+// provider's entry on retry rather than duplicating or detaching it for display.
+func systemInventoryName(leaf *x509.Certificate, rows nd.Res) (string, bool, error) {
+	if !rows.IsArray() {
+		return "", false, errors.New("invalid certificate inventory response")
+	}
+	digest := sha256.Sum256(leaf.Raw)
+	friendly := fmt.Sprintf("dashboard-https-%s-%x", leaf.NotAfter.UTC().Format("2006-01-02"), digest[:8])
+	legacy := fmt.Sprintf("tf-%x", digest)
+	for _, name := range []string{friendly, legacy} {
+		for _, row := range rows.Array() {
+			if row.Get("certificateName").String() != name+".pem" {
+				continue
+			}
+			if row.Get("certificateType").String() != "system" {
+				return "", false, errors.New("certificate inventory filename is already used by another certificate type")
+			}
+			return name, true, nil
+		}
+	}
+	return friendly, false, nil
+}
 func (r *webServerCertificate) reconcile(ctx context.Context, cert, key string) error {
 	if err := r.secure(); err != nil {
 		return err
@@ -177,10 +200,8 @@ func (r *webServerCertificate) reconcile(ctx context.Context, cert, key string) 
 			return errors.New("certificate does not permit TLS server authentication")
 		}
 	}
-	name := "tf-" + fingerprint
-	payload, err := uploadPayload(cert, key, name)
-	if err != nil {
-		return err
+	if _, err := tls.X509KeyPair([]byte(cert), []byte(key)); err != nil {
+		return errors.New("expected a valid certificate and matching private key")
 	}
 	serving, err := r.served(ctx)
 	if err != nil {
@@ -201,18 +222,15 @@ func (r *webServerCertificate) reconcile(ctx context.Context, cert, key string) 
 	if err != nil {
 		return err
 	}
-	rows := list.Get("certificateMetadata")
-	if !rows.IsArray() {
-		return errors.New("invalid certificate inventory response")
-	}
-	exists := false
-	for _, v := range rows.Array() {
-		if v.Get("certificateName").String() == name+".pem" && v.Get("certificateType").String() == "system" {
-			exists = true
-			break
-		}
+	name, exists, err := systemInventoryName(leaf, list.Get("certificateMetadata"))
+	if err != nil {
+		return err
 	}
 	if !exists {
+		payload, err := uploadPayload(cert, key, name)
+		if err != nil {
+			return err
+		}
 		res, err := c.Post(certPath, payload, nd.NoLogPayload, withContext)
 		if err != nil {
 			return err
