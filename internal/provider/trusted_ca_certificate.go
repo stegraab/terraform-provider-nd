@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -30,10 +31,11 @@ func init() { registry.RegisterResource("infra", func() resource.Resource { retu
 
 type trustedCA struct{ client *nd.Client }
 type caModel struct {
-	Name    types.String `tfsdk:"name"`
-	PEM     types.String `tfsdk:"certificate_pem"`
-	Digest  types.String `tfsdk:"sha256"`
-	Version types.Int64  `tfsdk:"inventory_version"`
+	Name     types.String `tfsdk:"name"`
+	PEM      types.String `tfsdk:"certificate_pem"`
+	Digest   types.String `tfsdk:"sha256"`
+	Expected types.String `tfsdk:"expected_sha256"`
+	Version  types.Int64  `tfsdk:"inventory_version"`
 }
 
 var caName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.pem$`)
@@ -43,10 +45,11 @@ func (*trustedCA) Metadata(_ context.Context, q resource.MetadataRequest, p *res
 	p.TypeName = q.ProviderTypeName + "_trusted_ca_certificate"
 }
 func (*trustedCA) Schema(_ context.Context, _ resource.SchemaRequest, p *resource.SchemaResponse) {
-	p.Schema = schema.Schema{Description: "An explicitly pinned public CA in the cluster-wide trust store. Destroy retains the certificate.", Attributes: map[string]schema.Attribute{
+	p.Schema = schema.Schema{Description: "A public CA with an optional fingerprint pin in the cluster-wide trust store. Destroy retains the certificate.", Attributes: map[string]schema.Attribute{
 		"name":              schema.StringAttribute{Required: true, Description: "Unique .pem inventory filename. Use a new filename when rotating a CA."},
 		"certificate_pem":   schema.StringAttribute{Required: true, Description: "A single public X.509 CA certificate, not a bundle or key."},
-		"sha256":            schema.StringAttribute{Required: true, Description: "Independently verified lowercase SHA-256 fingerprint of the DER certificate (64 hex digits, without separators)."},
+		"sha256":            schema.StringAttribute{Optional: true, Computed: true, Description: "SHA-256 of the DER certificate. Legacy configurations setting this attribute continue to enforce it as a pin; use expected_sha256 for new pins."},
+		"expected_sha256":   schema.StringAttribute{Optional: true, Description: "Optional independently verified lowercase DER SHA-256 fingerprint, without separators."},
 		"inventory_version": schema.Int64Attribute{Computed: true, Description: "Dashboard certificate metadata version when available."},
 	}}
 }
@@ -74,37 +77,94 @@ func (r *trustedCA) Configure(_ context.Context, q resource.ConfigureRequest, p 
 	c.HttpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	r.client = &c
 }
-func validateCA(m caModel) error {
-	if !caName.MatchString(m.Name.ValueString()) || !caHash.MatchString(m.Digest.ValueString()) {
-		return errors.New("expected a .pem filename and 64 lowercase hex SHA-256 digits")
-	}
-	s := strings.TrimSpace(m.PEM.ValueString())
+func caFingerprint(pemValue string) (string, error) {
+	s := strings.TrimSpace(pemValue)
 	b, rest := pem.Decode([]byte(s))
 	if !strings.HasPrefix(s, "-----BEGIN CERTIFICATE-----") || strings.Count(s, "-----BEGIN ") != 1 || b == nil || b.Type != "CERTIFICATE" || len(rest) != 0 {
-		return errors.New("expected exactly one PEM certificate")
+		return "", errors.New("expected exactly one PEM certificate")
 	}
 	c, err := x509.ParseCertificate(b.Bytes)
 	if err != nil || !c.BasicConstraintsValid || !c.IsCA || (c.KeyUsage != 0 && c.KeyUsage&x509.KeyUsageCertSign == 0) {
-		return errors.New("certificate must be an X.509 CA permitted to sign certificates")
+		return "", errors.New("certificate must be an X.509 CA permitted to sign certificates")
 	}
 	now := time.Now()
 	if now.Before(c.NotBefore) || now.After(c.NotAfter) {
-		return errors.New("CA certificate is not currently valid")
+		return "", errors.New("CA certificate is not currently valid")
 	}
 	sum := sha256.Sum256(c.Raw)
-	if hex.EncodeToString(sum[:]) != m.Digest.ValueString() {
-		return errors.New("CA certificate does not match the pinned SHA-256 fingerprint")
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func validateCAPins(actual string, pins ...types.String) error {
+	for _, p := range pins {
+		if p.IsNull() || p.IsUnknown() {
+			continue
+		}
+		if !caHash.MatchString(p.ValueString()) || p.ValueString() != actual {
+			return errors.New("CA certificate does not match the pinned SHA-256 fingerprint")
+		}
 	}
 	return nil
+}
+func validatedCADigest(m caModel) (string, error) {
+	if !caName.MatchString(m.Name.ValueString()) {
+		return "", errors.New("expected a .pem filename")
+	}
+	actual, err := caFingerprint(m.PEM.ValueString())
+	if err != nil {
+		return "", err
+	}
+	return actual, validateCAPins(actual, m.Digest, m.Expected)
 }
 func (*trustedCA) ValidateConfig(ctx context.Context, q resource.ValidateConfigRequest, p *resource.ValidateConfigResponse) {
 	var m caModel
 	p.Diagnostics.Append(q.Config.Get(ctx, &m)...)
-	if p.Diagnostics.HasError() || m.Name.IsUnknown() || m.PEM.IsUnknown() || m.Digest.IsUnknown() || m.Name.IsNull() || m.PEM.IsNull() || m.Digest.IsNull() {
+	if p.Diagnostics.HasError() || m.Name.IsUnknown() || m.PEM.IsUnknown() || m.Name.IsNull() || m.PEM.IsNull() {
 		return
 	}
-	if err := validateCA(m); err != nil {
+	if _, err := validatedCADigest(m); err != nil {
 		p.Diagnostics.AddError("Invalid trusted CA", err.Error())
+	}
+}
+
+// Plan from configuration, not a prior computed value. In particular, when the
+// issuer PEM is unknown during renewal we must not reuse the old digest.
+func (*trustedCA) ModifyPlan(ctx context.Context, q resource.ModifyPlanRequest, p *resource.ModifyPlanResponse) {
+	if q.Plan.Raw.IsNull() {
+		return
+	}
+	var config caModel
+	p.Diagnostics.Append(q.Config.Get(ctx, &config)...)
+	if p.Diagnostics.HasError() {
+		return
+	}
+	if config.PEM.IsUnknown() || config.PEM.IsNull() {
+		if config.Digest.IsNull() {
+			p.Diagnostics.Append(p.Plan.SetAttribute(ctx, path.Root("sha256"), types.StringUnknown())...)
+		}
+		return
+	}
+	fp, err := caFingerprint(config.PEM.ValueString())
+	if err == nil {
+		err = validateCAPins(fp, config.Digest, config.Expected)
+	}
+	if err != nil {
+		p.Diagnostics.AddError("Invalid trusted CA", err.Error())
+		return
+	}
+	if !q.State.Raw.IsNull() {
+		var old caModel
+		p.Diagnostics.Append(q.State.Get(ctx, &old)...)
+		if p.Diagnostics.HasError() {
+			return
+		}
+		if old.Name.Equal(config.Name) && old.Digest.ValueString() != fp {
+			p.Diagnostics.AddError("Refusing to overwrite shared CA", "Rotate using a new inventory filename; retire the old trust anchor separately.")
+			return
+		}
+	}
+	if config.Digest.IsNull() {
+		p.Diagnostics.Append(p.Plan.SetAttribute(ctx, path.Root("sha256"), types.StringValue(fp))...)
 	}
 }
 func caContext(ctx context.Context) func(*nd.Req) {
@@ -144,10 +204,12 @@ func (r *trustedCA) write(ctx context.Context, plan tfsdk.Plan, previous *caMode
 	if d.HasError() {
 		return
 	}
-	if err := validateCA(m); err != nil {
+	actual, err := validatedCADigest(m)
+	if err != nil {
 		d.AddError("Invalid trusted CA", err.Error())
 		return
 	}
+	m.Digest = types.StringValue(actual)
 	name := m.Name.ValueString()
 	known := previous != nil && previous.Name.Equal(m.Name)
 	if known && !previous.Digest.Equal(m.Digest) {
