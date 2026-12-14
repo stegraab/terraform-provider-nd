@@ -2,13 +2,9 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -92,64 +88,11 @@ func (*oidcLoginDomain) Schema(_ context.Context, _ resource.SchemaRequest, p *r
 		"username_attribute":    schema.StringAttribute{Required: true, Validators: []validator.String{stringvalidator.LengthAtLeast(1)}},
 		"use_proxy":             schema.BoolAttribute{Required: true}}}
 }
-func (r *oidcLoginDomain) Configure(_ context.Context, q resource.ConfigureRequest, p *resource.ConfigureResponse) {
-	if q.ProviderData == nil {
-		return
-	}
-	n, ok := q.ProviderData.(*NDClient)
-	if !ok || n.ApiClient == nil {
-		p.Diagnostics.AddError("Unexpected provider client", "Expected a dashboard client.")
-		return
-	}
-	src := n.ApiClient
-	u, err := url.Parse(src.Url)
-	if err != nil || u.Scheme != "https" || u.Host == "" || src.Insecure {
-		p.Diagnostics.AddError("Verified HTTPS required", "Use a trusted HTTPS connection for OIDC client credentials.")
-		return
-	}
-	c, err := nd.NewClient(src.Url, src.BasePath, src.Usr, src.Pwd, src.Domain, false, nd.MaxRetries(0))
-	if err != nil {
-		p.Diagnostics.AddError("Cannot configure OIDC client", err.Error())
-		return
-	}
-	c.HttpClient.Transport = src.HttpClient.Transport
-	c.HttpClient.Timeout = src.HttpClient.Timeout
-	c.HttpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	r.client = &c
+func (r *oidcLoginDomain) Configure(ctx context.Context, q resource.ConfigureRequest, p *resource.ConfigureResponse) {
+	configureInfraClient(ctx, q, p, &r.client)
 }
-
-// Use status codes (not text matching) for 404, and never log request/response bodies:
-// some dashboards return the client secret in a successful GET or an error response.
 func (r *oidcLoginDomain) call(ctx context.Context, method, endpoint string, body, out any) (int, error) {
-	var buf bytes.Buffer
-	if body != nil {
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			return 0, err
-		}
-	}
-	if err := r.client.Authenticate(); err != nil {
-		return 0, err
-	}
-	req, err := http.NewRequestWithContext(ctx, method, r.client.Url+r.client.BasePath+endpoint, &buf)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Authorization", "Bearer "+r.client.Token)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := r.client.HttpClient.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode/100 != 2 {
-		return res.StatusCode, fmt.Errorf("%s %s returned HTTP %d", method, endpoint, res.StatusCode)
-	}
-	if out != nil {
-		if err := json.NewDecoder(res.Body).Decode(out); err != nil {
-			return res.StatusCode, errors.New("invalid dashboard response")
-		}
-	}
-	return res.StatusCode, nil
+	return infraJSON(ctx, r.client, method, endpoint, body, out)
 }
 func (r *oidcLoginDomain) get(ctx context.Context, name string) (*domainDocument, error) {
 	if !validDomain(name) {
