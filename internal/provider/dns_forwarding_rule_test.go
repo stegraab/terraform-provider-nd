@@ -14,7 +14,7 @@ import (
 )
 
 func TestConditionalDNSLifecycle(t *testing.T) {
-	const before = `{"name":"cluster","networkingMode":"l2","externalServiceStatusList":[],"virtualIpList":[],"ntp":{"serverList":[{"host":"time.example"}]},"coredns":{"forwardList":[{"from":"another.example","toList":["192.0.2.1"]},{"from":".","toList":["192.0.2.53","192.0.2.54"],"policy":"random"}],"searchDomainList":["example.com"]}}`
+	const before = `{"name":"cluster","networkingMode":"l2","externalServiceStatusList":[],"virtualIpList":[],"ntp":{"serverList":[{"host":"time.example"}]},"coredns":{"forwardList":[{"from":"another.example","toList":["192.0.2.1"]},{"toList":["192.0.2.53","192.0.2.54"]}],"searchDomainList":["example.com"]}}`
 	var config jsonFields
 	require.NoError(t, json.Unmarshal([]byte(before), &config))
 	writes := 0
@@ -56,7 +56,8 @@ func TestConditionalDNSLifecycle(t *testing.T) {
 	got, err := cfg.get(f.Domain)
 	require.NoError(t, err)
 	require.Equal(t, &f, got)
-	require.Equal(t, `"."`, string(cfg.rules[2]["from"]))
+	require.NotContains(t, cfg.rules[2], "from")
+	require.JSONEq(t, `["192.0.2.53","192.0.2.54"]`, string(cfg.rules[2]["toList"]))
 	require.Equal(t, `["example.com"]`, string(cfg.dns["searchDomainList"]))
 	require.ErrorContains(t, r.change(ctx, "create", f), "import")
 	require.Equal(t, 1, writes)

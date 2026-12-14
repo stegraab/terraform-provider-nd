@@ -124,9 +124,18 @@ func (c *clusterDNS) locate(domain string) (index, insert int, err error) {
 	index = -1
 	insert = len(c.rules)
 	for i, e := range c.rules {
-		var name string
-		if json.Unmarshal(e["from"], &name) != nil || name == "" {
-			return 0, 0, errors.New("invalid forwarding rule in cluster response")
+		// ND 4.3.1 can omit "from" on its default provider list. Preserve
+		// that entry verbatim and insert suffix-specific rules before it.
+		name := "."
+		if raw, ok := e["from"]; ok {
+			if string(raw) == "null" || json.Unmarshal(raw, &name) != nil || name == "" {
+				return 0, 0, errors.New("invalid forwarding rule in cluster response")
+			}
+		} else {
+			var servers []string
+			if json.Unmarshal(e["toList"], &servers) != nil || len(servers) == 0 {
+				return 0, 0, errors.New("missing default DNS upstreams in cluster response")
+			}
 		}
 		k := canonical(name)
 		if k == domain {
